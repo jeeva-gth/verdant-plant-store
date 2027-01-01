@@ -1,0 +1,26 @@
+# Review only. Applying this Blueprint provisions PAID compute and storage.
+services:
+  - type: web
+    name: verdant-protected-demo
+    runtime: node
+    plan: starter
+    numInstances: 1
+    autoDeployTrigger: "off"
+    buildCommand: node --test store.test.js
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    disk:
+      name: verdant-demo-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_VERSION
+        value: "24.x"
+      - key: HOST
+        value: "0.0.0.0"
+      - key: DB_PATH
+        value: /var/data/store.db
+      - key: PUBLIC_ORIGIN
+        sync: false
+      - key: DEMO_GATEWAY_SECRET
+        sync: false
