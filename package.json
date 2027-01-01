@@ -1,0 +1,12 @@
+{
+  "name": "verdant-plant-store",
+  "private": true,
+  "engines": { "node": "24.x" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test store.test.js mongo-store.test.js worker/proxy.test.mjs"
+  },
+  "dependencies": {
+    "mongodb": "7.10.x"
+  }
+}

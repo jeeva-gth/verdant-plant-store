@@ -2,7 +2,7 @@
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
-const { DatabaseSync } = require("node:sqlite");
+const {OrderError, addLine} = require("./order");
 const gateway = require("./gateway");
 const loopback = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const seed = [
@@ -62,6 +62,7 @@ const seed = [
     ],
 ];
 function openStore(filename) {
+    const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(filename);
     db.exec(`
         PRAGMA journal_mode = WAL;
@@ -72,7 +73,35 @@ function openStore(filename) {
         const insert = db.prepare("INSERT INTO products VALUES (?, ?, ?, ?, ?, ?, ?)");
         for (const p of seed) insert.run(...p);
     }
-    return db;
+    return {
+        close: () => db.close(),
+        catalog({q, category, limit, offset}) {
+            const where = " WHERE instr(lower(name), lower(?)) > 0 AND (? = '' OR category = ?)";
+            const args = [q, category, category];
+            const total = db.prepare("SELECT COUNT(*) AS count FROM products" + where).get(...args).count;
+            const items = db.prepare("SELECT * FROM products" + where + " ORDER BY id LIMIT ? OFFSET ?")
+                .all(...args, limit, offset);
+            return {items, total};
+        },
+        place(merged) {
+            db.exec("BEGIN IMMEDIATE");
+            try {
+                const order = {items: [], total: 0};
+                for (const [id, quantity] of merged) {
+                    const product = db.prepare("SELECT * FROM products WHERE id = ?").get(id);
+                    addLine(order, product, id, quantity);
+                    db.prepare("UPDATE products SET stock = stock - ? WHERE id = ?").run(quantity, id);
+                }
+                const result = db.prepare("INSERT INTO orders (items, total, created_at) VALUES (?, ?, ?)")
+                    .run(JSON.stringify(order.items), order.total, new Date().toISOString());
+                db.exec("COMMIT");
+                return {id: Number(result.lastInsertRowid), total: order.total};
+            } catch (err) {
+                db.exec("ROLLBACK");
+                throw err;
+            }
+        }
+    };
 }
 const json = (res, status, data) => {
     res.writeHead(status, {
@@ -116,11 +145,20 @@ function config(env) {
     } else if (protectedMode) {
         throw new Error("Set PUBLIC_ORIGIN before binding outside loopback");
     }
-    const settings = { host, port, origin, dbPath: env.DB_PATH || path.join(__dirname, "store.db") };
+    const backend = env.DB_BACKEND ?? "sqlite";
+    if (!["sqlite", "mongodb"].includes(backend)) throw new Error("Invalid DB_BACKEND");
+    const settings = { host, port, origin, backend };
+    if (backend === "sqlite") settings.dbPath = env.DB_PATH || path.join(__dirname, "store.db");
     if (protectedMode) {
-        if (!env.DB_PATH || !path.isAbsolute(env.DB_PATH))
+        if (backend === "sqlite" && (!env.DB_PATH || !path.isAbsolute(env.DB_PATH)))
             throw new Error("Hosted DB_PATH must be an absolute file path");
         settings.gatewayDigest = gateway.configure(env.DEMO_GATEWAY_SECRET);
+    }
+    if (backend === "mongodb") {
+        if (!/^[a-zA-Z0-9_-]{1,63}$/.test(env.MONGODB_DB || "") ||
+            /^(admin|config|local)$/i.test(env.MONGODB_DB))
+            throw new Error("Set MONGODB_DB to a dedicated demo database");
+        settings.database = env.MONGODB_DB;
     }
     return settings;
 }
@@ -146,12 +184,15 @@ function createLimiter(now) {
     };
 }
 
-function createServer({ dbPath = ":memory:", origin, now = Date.now, gatewayDigest } = {}) {
-    const db = openStore(dbPath);
+function createServer({ dbPath = ":memory:", origin, now = Date.now, gatewayDigest, backend = "sqlite" } = {}, store) {
+    if (!store && backend !== "sqlite") throw new Error("Storage is not connected");
+    const db = store ?? openStore(dbPath);
     const limit = createLimiter(now);
     const server = http.createServer({ requestTimeout: 15000, headersTimeout: 10000 },
         (req, res) => handle(req, res, db, origin, limit, gatewayDigest));
-    server.once("close", () => db.close());
+    server.once("close", async () => {
+        try { await db.close(); } catch { console.error("Storage close failed"); }
+    });
     return server;
 }
 
@@ -192,18 +233,7 @@ async function handle(req, res, db, origin, rateLimit, gatewayDigest) {
                 0,
                 Math.min(10000, Number(url.searchParams.get("offset")) || 0),
             );
-            const where = " WHERE instr(lower(name), lower(?)) > 0 AND (? = '' OR category = ?)";
-            const args = [q, category, category];
-            const total = db
-                .prepare("SELECT COUNT(*) AS count FROM products" + where)
-                .get(...args).count;
-            const items = db
-                .prepare(
-                    "SELECT * FROM products" +
-                        where +
-                        " ORDER BY id LIMIT ? OFFSET ?",
-                )
-                .all(...args, Math.floor(limit), Math.floor(offset));
+            const {items,total} = await db.catalog({q, category, limit:Math.floor(limit), offset:Math.floor(offset)});
             return json(res, 200, { items, total, limit, offset });
         }
         if (req.method === "POST" && url.pathname === "/api/demo-orders") {
@@ -244,50 +274,7 @@ async function handle(req, res, db, origin, rateLimit, gatewayDigest) {
             }
             if ([...merged.values()].some((n) => n > 20))
                 return json(res, 400, { error: "Maximum 20 per plant." });
-            db.exec("BEGIN IMMEDIATE");
-            try {
-                let total = 0;
-                const items = [];
-                for (const [id, quantity] of merged) {
-                    const product = db
-                        .prepare("SELECT * FROM products WHERE id = ?")
-                        .get(id);
-                    if (!product || !Number.isSafeInteger(product.stock) || product.stock < quantity ||
-                        !Number.isSafeInteger(product.price) || product.price < 0)
-                        throw new Error(
-                            "A plant is unavailable in that quantity.",
-                        );
-                    items.push({
-                        id,
-                        name: product.name,
-                        price: product.price,
-                        quantity,
-                    });
-                    total += product.price * quantity;
-                    if (!Number.isSafeInteger(total)) throw new Error("Invalid order total.");
-                    db.prepare(
-                        "UPDATE products SET stock = stock - ? WHERE id = ?",
-                    ).run(quantity, id);
-                }
-                const result = db
-                    .prepare(
-                        "INSERT INTO orders (items, total, created_at) VALUES (?, ?, ?)",
-                    )
-                    .run(
-                        JSON.stringify(items),
-                        total,
-                        new Date().toISOString(),
-                    );
-                db.exec("COMMIT");
-                return json(res, 201, {
-                    id: Number(result.lastInsertRowid),
-                    total,
-                });
-            } catch (err) {
-                db.exec("ROLLBACK");
-                if (err.code) throw err;
-                return json(res, 400, { error: err.message });
-            }
+            return json(res, 201, await db.place(merged));
         }
         const files = {
             "/": ["index.html", "text/html; charset=utf-8"],
@@ -305,15 +292,27 @@ async function handle(req, res, db, origin, rateLimit, gatewayDigest) {
         }
         return json(res, 404, { error: "Not found" });
     } catch (err) {
+        if (err instanceof OrderError) return json(res, 400, {error: err.message});
         console.error("Request processing failed");
         if (!res.headersSent)
             json(res, 500, { error: "Something went wrong." });
         else res.end();
     }
 }
-module.exports = { config, createServer };
+async function prepare(env) {
+    const settings = config(env);
+    const store = settings.backend === "mongodb"
+        ? await require("./mongo-store").connect(env.MONGODB_URI, settings.database, seed)
+        : undefined;
+    return {server: createServer(settings, store), settings};
+}
+module.exports = { config, createServer, prepare };
 if (require.main === module) {
-    const settings = config(process.env);
-    createServer(settings).listen(settings.port, settings.host, () =>
+    prepare(process.env).then(({server, settings}) => {
+        server.listen(settings.port, settings.host, () =>
         console.log("Plant store listening on %s port %d", settings.host, settings.port));
+    }).catch(() => {
+        console.error("Startup failed. Check storage settings, driver availability and gateway configuration.");
+        process.exitCode = 1;
+    });
 }

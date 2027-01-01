@@ -1,14 +1,12 @@
 # Verdant protected demo on Render
 
-**Review only. Applying this Blueprint can start a deployment and incur charges.** This is a demo with finite simulated inventory. No real payments or deliveries. Local use stays on 127.0.0.1:3000 with no gateway setup.
+**Free-only draft.** No deployment is authorized. No real payment or delivery. Local SQLite still works without dependencies. Follow [ATLAS.md](ATLAS.md) before considering hosting.
 
-## Costs and decisions
-
-- [render.yaml](render.yaml) requests **one paid Starter web service** and **a separately billed 1 GB persistent disk**. Check [Render pricing](https://render.com/pricing) and the quoted resources before approval. Gateway, domain, monitoring, off-site backup storage and transfer may cost extra. No free ephemeral fallback is intended.
-- Keep one instance. A disk attaches to one instance and deployments can interrupt service. Plan a maintenance window. See [Render disk restrictions](https://render.com/docs/disks).
-- The [Blueprint](https://render.com/docs/blueprint-spec) disables automatic code deploys. This does not prevent initial provisioning, manual deployment or configuration changes. Do not apply it until gateway, cost and recovery arrangements are approved.
+The local [Blueprint](render.yaml) targets one Render Free service backed by Atlas Free with no disk. Do not apply an older published Blueprint that requests paid compute or a disk. [Render Free](https://render.com/docs/free) has ephemeral local storage, sleeps after 15 idle minutes and shares 750 monthly instance hours per workspace. Expect cold starts and possible quota suspensions. Avoid paid extras and automatic overage charges. If secure ingress, a gateway, backups or network access cannot be arranged at zero cost, keep the demo local.
 
 ## Required gateway
+
+The [Worker draft and setup guide](worker/README.md) describe a possible Workers Free and Zero Trust Free gateway. It requires separate authorization, account setup, live verification and confirmation of the no-charge terms. The Blueprint does not create it.
 
 1. Choose a gateway that can authenticate invited users, deny everyone else by default, and inject a private request header on the server side. Protect the whole site including assets, APIs and all HTTP methods. Configure secure sessions, explicit logout, access revocation and per-user throttling. Block anonymous traffic before forwarding it.
 2. Serve one HTTPS visitor origin. Redirect HTTP to HTTPS, enforce HSTS after certificate checks, preserve the visitor Origin header, and disable shared response caching. Forward only to the fixed Render HTTPS upstream with certificate verification and the correct upstream Host. Never forward the private header across redirects. Render [terminates TLS at its load balancer](https://render.com/docs/web-services).
@@ -17,17 +15,15 @@
 
 ## Render settings for a future approved deployment
 
-- Review a source bundle containing server.js, gateway.js, public/, store.test.js and render.yaml. Exclude databases, sidecars, backups and local environment files. The build runs isolated tests. Start uses `node server.js`. [Node 24.x](https://render.com/docs/node-version) uses built-in SQLite. Render supplies PORT. HOST is 0.0.0.0.
-- Mount the paid disk at /var/data before first start. Confirm /var/data/store.db and its WAL and shared memory files use that mount. The app cannot distinguish a writable ephemeral directory from a persistent volume. Do not upload the local database. An empty disk starts with six seeded plants.
+- Review the source and package-lock.json first. The draft build is `npm ci --ignore-scripts && npm test`. Start with `node server.js` using NODE_VERSION 24.x, HOST 0.0.0.0 and the supplied PORT. Health path is /healthz. Keep auto-deploy off. Initial provisioning still requires approval.
+- Set DB_BACKEND to mongodb, MONGODB_DB to verdant_demo and inject MONGODB_URI privately. Use only the separate approved Atlas Free project. Confirm Render egress can be narrowly allowlisted. Do not attach a disk, set DB_PATH or upload local data.
 - Supply PUBLIC_ORIGIN as the exact visitor HTTPS origin, with no path, default port suffix or trailing slash. It is the gateway-facing browser origin, which may differ from the upstream.
 - An authorized operator must later supply DEMO_GATEWAY_SECRET privately on Render and the matching value at the gateway. Require a unique high-entropy secret with 32–128 ASCII letters, digits, underscores or hyphens. Length checks cannot ensure entropy. The Blueprint contains only unsynced field names. Review these settings separately on updates because Render does not synchronize existing `sync: false` values. Rotate both ends during a maintenance window. A mismatch denies access.
 - Non-loopback or Render startup rejects missing settings before opening SQLite. Exact `GET /healthz` is the only anonymous probe. It returns a static success flag without touching inventory. [Render health checks](https://render.com/docs/health-checks) should use that path directly. Liveness does not prove authentication, persistent storage or checkout works.
 
-## Required backup and recovery settings
+## Recovery before sharing
 
-Assign an operator and configure a SQLite-consistent online backup from the running service using Node's SQLite backup API or a managed SQLite-aware equivalent. Schedule at least daily and before upgrades. Encrypt copies, restrict access, move them off the service disk, retain at least seven daily copies and alert on failures or backups older than 24 hours. These are proposed demo settings and are not provisioned by the Blueprint.
-
-Do not copy only the live database file while WAL is active. [Render warns against disk snapshot restores for databases](https://render.com/docs/disks). Test restoration to a separate empty directory before sharing and after backup changes. Check SQLite integrity and compare catalog, order counts and stock. For recovery, stop writes, preserve the current file set, restore a verified backup to a clean directory without old sidecars, then restart and verify. Document the recovery time and acceptable data loss.
+Decide whether all demo records are disposable. For retained records, define recovery targets, schedule authorized encrypted off-cluster backups, alert on failures and test a restore in a separate approved database. Do not assume Free includes managed backup access. Never use local SQLite as an automatic fallback. Check costs first.
 
 ## Acceptance checks before sharing
 

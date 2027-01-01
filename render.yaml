@@ -1,25 +1,24 @@
-# Review only. Applying this Blueprint provisions PAID compute and storage.
+# Free-only draft. Requires a reviewed package-lock.json and external gateway.
 services:
   - type: web
     name: verdant-protected-demo
     runtime: node
-    plan: starter
-    numInstances: 1
+    plan: free
     autoDeployTrigger: "off"
-    buildCommand: node --test store.test.js
+    buildCommand: npm ci --ignore-scripts && npm test
     startCommand: node server.js
     healthCheckPath: /healthz
-    disk:
-      name: verdant-demo-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: NODE_VERSION
         value: "24.x"
       - key: HOST
         value: "0.0.0.0"
-      - key: DB_PATH
-        value: /var/data/store.db
+      - key: DB_BACKEND
+        value: mongodb
+      - key: MONGODB_DB
+        value: verdant_demo
+      - key: MONGODB_URI
+        sync: false
       - key: PUBLIC_ORIGIN
         sync: false
       - key: DEMO_GATEWAY_SECRET
