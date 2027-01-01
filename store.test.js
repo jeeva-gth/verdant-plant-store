@@ -57,6 +57,21 @@ const gateway = require("./gateway");
 const hosted = { HOST:"0.0.0.0", PORT:"8080", DB_PATH:require("node:path").join(__dirname,"data","store.db"),
     PUBLIC_ORIGIN:"https://demo.example" };
 
+test("browser Basic auth and forged proxy headers cannot bypass the Render gate", async t=>{
+    const origin = hosted.PUBLIC_ORIGIN;
+    const base = await start(t,{origin,gatewayDigest:Buffer.alloc(32)});
+    const headers = {
+        origin, "Content-Type":"application/json",
+        authorization:"Basic "+btoa("public:test-label"),
+        "X-Verdant-Gateway":"untrusted", "X-Forwarded-Host":"demo.example",
+        "X-Forwarded-For":"127.0.0.1", "CF-Connecting-IP":"127.0.0.1"
+    };
+    for (const path of ["/","/styles.css","/app.js","/api/products","/healthz?redirect=/"])
+        assert.equal((await fetch(base+path,{headers})).status,403);
+    assert.equal((await submit(base,headers)).status,403);
+    assert.deepEqual(await (await fetch(base+"/healthz")).json(),{ok:true});
+});
+
 test("hosted startup fails closed before opening SQLite", () => {
     for (const HOST of ["0.0.0.0","::","host.example"])
         assert.throws(()=>config({...hosted,HOST}),/DEMO_GATEWAY_SECRET/);

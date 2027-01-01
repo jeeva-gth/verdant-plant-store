@@ -18,47 +18,30 @@ const policy = {
     "Cross-Origin-Resource-Policy":"same-origin",
     "Strict-Transport-Security":"max-age=86400"
 };
-const deny = status => Response.json({error:"Request unavailable."}, {status, headers:policy});
+const deny = (status, extra={}) => Response.json({error:"Request unavailable."},
+    {status, headers:{...policy,...extra}});
 
-function decode(part) {
-    if (!/^[A-Za-z0-9_-]+$/.test(part)) throw Error();
-    return Uint8Array.from(atob(part.replaceAll("-","+").replaceAll("_","/")), c=>c.charCodeAt(0));
+function strong(value, min=32) {
+    return typeof value==="string" && /^[A-Za-z0-9_-]+$/.test(value) &&
+        value.length>=min && value.length<=128 && new Set(value).size>=Math.min(16,min/2) &&
+        !/example|placeholder|changeme|never_use_for_access|password/i.test(value);
 }
 
-export function validClaims(claims, env, now) {
-    return claims.iss === env.ACCESS_ISSUER && claims.type === "app" &&
-        Array.isArray(claims.aud) && claims.aud.includes(env.ACCESS_AUD) &&
-        typeof claims.email === "string" && claims.email.length > 0 &&
-        Number.isSafeInteger(claims.exp) && now < claims.exp &&
-        Number.isSafeInteger(claims.iat) && claims.iat <= now &&
-        (claims.nbf === undefined || (Number.isSafeInteger(claims.nbf) && claims.nbf <= now));
+async function digest(input) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256",encoder.encode(input)));
 }
 
-// Cache only public signing keys, never tokens or authorization decisions.
-let keyCache;
-async function authenticated(request, env, send) {
-    const token = request.headers.get("Cf-Access-Jwt-Assertion");
-    if (!token || token.length > 16384) return false;
-    const parts = token.split(".");
-    if (parts.length !== 3) return false;
-    const [head, payload, signature] = parts;
-    const header = JSON.parse(decoder.decode(decode(head)));
-    if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid || header.crit) return false;
-    const issuer = env.ACCESS_ISSUER;
-    if (keyCache?.issuer !== issuer || Date.now() >= keyCache.until) {
-        const response = await send(issuer+"/cdn-cgi/access/certs",{redirect:"manual"});
-        if (response.status !== 200) return false;
-        const {keys} = await response.json();
-        if (!Array.isArray(keys)) return false;
-        keyCache = {issuer, keys, until: Date.now()+300000};
+async function limit(request, env) {
+    const ip = request.headers.get("CF-Connecting-IP");
+    if (!ip || !/^[0-9a-f:.]{2,45}$/i.test(ip)) return deny(503);
+    try {
+        const peer = Array.from(await digest(ip), b=>b.toString(16).padStart(2,"0")).join("");
+        const allowed = await env.LIMITER.getByName("verdant").allow(peer,request.method==="POST");
+        if (allowed === false) return deny(429,{"Retry-After":"60"});
+        if (allowed !== true) return deny(503);
+    } catch {
+        return deny(503);
     }
-    const jwk = keyCache.keys.find(k=>k.kid===header.kid && k.kty==="RSA" && k.alg==="RS256");
-    if (!jwk) return false;
-    const key = await crypto.subtle.importKey("jwk",jwk,
-        {name:"RSASSA-PKCS1-v1_5",hash:"SHA-256"},false,["verify"]);
-    if (!await crypto.subtle.verify("RSASSA-PKCS1-v1_5",key,decode(signature),
-        encoder.encode(head+"."+payload))) return false;
-    return validClaims(JSON.parse(decoder.decode(decode(payload))),env,Math.floor(Date.now()/1000));
 }
 
 async function boundedText(stream, maximum) {
@@ -78,26 +61,30 @@ async function boundedText(stream, maximum) {
     }
 }
 
-// Dependency injection is for isolated tests only. The exported Worker uses
-// the platform fetch and mandatory signature verification.
-export function createProxy(send, verify = authenticated) {
+// Tests use Node's timingSafeEqual in place of the Workers Web Crypto extension.
+export function createProxy(send, equal=(a,b)=>crypto.subtle.timingSafeEqual(a,b)) {
     return async (request, env) => {
         try {
             const url = new URL(request.url);
             const secret = env.DEMO_GATEWAY_SECRET;
             if (!/^https:\/\/[a-z0-9-]+\.onrender\.com$/.test(env.RENDER_ORIGIN) ||
                 !/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(env.PUBLIC_ORIGIN) ||
-                !/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(env.ACCESS_ISSUER) ||
-                !/^[a-f0-9]{64}$/.test(env.ACCESS_AUD) ||
-                typeof secret !== "string" || !/^[A-Za-z0-9_-]{32,128}$/.test(secret))
+                !strong(env.BASIC_USER,12) || !strong(env.BASIC_PASSWORD) || !strong(secret) ||
+                new Set([env.BASIC_USER,env.BASIC_PASSWORD,secret]).size !== 3)
                 return deny(503);
-            if (url.origin !== env.PUBLIC_ORIGIN || request.headers.has("Upgrade")) return deny(403);
+            if (url.origin !== env.PUBLIC_ORIGIN || url.username || url.password ||
+                request.headers.has("Upgrade")) return deny(403);
             const type = routes.get(request.method+" "+url.pathname);
             if (!type) return deny(404);
-            if (!await verify(request,env,send)) return deny(403);
+            const blocked = await limit(request,env);
+            if (blocked) return blocked;
+            const auth = request.headers.get("Authorization") || "";
+            const expected = btoa(env.BASIC_USER+":"+env.BASIC_PASSWORD);
+            const supplied = /^Basic ([A-Za-z0-9+/]{1,344}={0,2})$/i.exec(auth)?.[1];
+            if (!supplied || !equal(await digest(supplied),await digest(expected)))
+                return deny(401,{"WWW-Authenticate":'Basic realm="Verdant demo", charset="UTF-8"'});
 
-            // Rebuild headers so inbound cookies, Access assertions, forwarded
-            // addresses and any client copies of the private header are absent.
+            // Never clone the browser Request. Only explicitly permitted headers cross the boundary.
             const headers = new Headers();
             const origin = request.headers.get("Origin");
             if (origin !== null && origin !== env.PUBLIC_ORIGIN) return deny(403);
@@ -112,6 +99,10 @@ export function createProxy(send, verify = authenticated) {
                 options.body = await boundedText(request.body,16384);
                 if (options.body === null) return deny(413);
             }
+            const privateValues = [secret,env.BASIC_USER,env.BASIC_PASSWORD,expected];
+            const reflects = text => privateValues.some(value=>text.includes(value));
+            if (Array.from(url.searchParams).some(([k,v])=>reflects(k)||reflects(v)) ||
+                (options.body && reflects(options.body))) return deny(400);
             headers.set("X-Verdant-Gateway",secret);
             const upstream = await send(env.RENDER_ORIGIN + url.pathname + url.search, options);
             const mime = upstream.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
@@ -119,7 +110,7 @@ export function createProxy(send, verify = authenticated) {
                 (upstream.status >= 300 && upstream.status < 400) ||
                 mime !== (upstream.ok ? type : "application/json")) return deny(502);
             const text = await boundedText(upstream.body, 512 * 1024);
-            if (text === null || text.includes(secret)) return deny(502);
+            if (text === null || reflects(text)) return deny(502);
             const output = new Headers(policy);
             output.set("Content-Type",mime+"; charset=utf-8");
             const retry = upstream.headers.get("Retry-After");

@@ -1,0 +1,12 @@
+{
+  "name": "verdant-demo-gateway",
+  "main": "index.mjs",
+  "compatibility_date": "2025-09-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [{ "name": "LIMITER", "class_name": "DemoLimiter" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DemoLimiter"] }]
+}

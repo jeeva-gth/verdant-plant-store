@@ -18,7 +18,7 @@ Run `node --test store.test.js mongo-store.test.js worker/proxy.test.mjs` for al
 
 ## Protected hosting checklist
 
-Read [Render setup and verification](RENDER.md) and the [Cloudflare Worker gateway guide](worker/README.md). The local Blueprint is a free-only draft. Use one Node 24 instance behind an authenticated HTTPS gateway. The gateway signs visitors in. The app verifies the gateway on every hosted request except exact `GET /healthz`. Origin checks alone cannot authenticate visitors.
+Read [Render setup and verification](RENDER.md) and the [Cloudflare Worker gateway guide](worker/README.md). The local Blueprint is a free-only draft. The Worker checks HTTP Basic authentication over HTTPS for the interview demo. Render independently verifies the Worker on every hosted request except exact `GET /healthz`. Keep browser credentials separate from the Render gateway binding. No Zero Trust checkout is needed.
 
 | Setting | Local default | Hosted example |
 | --- | --- | --- |
@@ -35,7 +35,7 @@ Non-loopback listeners and Render require PUBLIC_ORIGIN and DEMO_GATEWAY_SECRET.
 
 Include the storage modules, public assets, dependency manifests and both test suites in future source reviews. Never include local databases, sidecars, dependency directories or secrets.
 
-Each socket peer has a fixed one-minute budget of 180 total requests, including at most 15 POST attempts. A 429 response includes Retry-After in seconds. Limits reset on restart. Forwarding headers are ignored, so visitors behind a gateway can share a budget. Apply per-user throttling at the gateway and check expected traffic before inviting users.
+Render allows 180 requests including at most 15 POST attempts per socket peer per minute. Counters reset on restart. Visitors can share a proxy budget. The Worker separately limits each visitor IP to 60 requests including at most 10 order attempts per fixed minute. A 429 includes Retry-After in seconds. A failed edge limiter denies access.
 
 Before sharing, verify anonymous access is denied for both the page and API, then confirm an authorized demo order survives a restart. Exercise backup recovery on a separate database.
 
